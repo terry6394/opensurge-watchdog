@@ -7,10 +7,11 @@ export const fail = (reason:string) => fact('failed',reason)
 export const unknown = (reason:string) => fact('unknown',reason)
 export type Facts = Record<string, Fact>
 export type Kind = 'base'|'openai'|'live'
-export type Action = 'start'|'restart_mihomo'
+export type Action = 'start'|'restart_mihomo'|'open_app'|'start_control'|'start_helper'|'restore_route'
+export const actions:Action[]=['start','restart_mihomo','open_app','start_control','start_helper','restore_route']
 export const defaults = {
   baseSeconds:60, openaiSeconds:300, liveSeconds:3600, liveDailyLimit:0,
-  notify:true, actions:[] as Action[],
+  autoTriage:false, maintainGateway:false, stopDelaySeconds:30, notify:true, actions:[] as Action[],
   ai:{provider:'off' as 'off'|'local'|'deepseek',model:'',localPort:11434,allowRemote:false},
   urls:{domestic:'https://www.baidu.com/',github:'https://github.com/',google:'https://www.google.com/generate_204',
     openai:'https://chatgpt.com/',api:'https://api.openai.com/v1/models'},
@@ -20,11 +21,11 @@ export type Config=typeof defaults
 export function config(raw:Partial<Config>):Config {
   const c={...defaults,...raw,ai:{...defaults.ai,...raw.ai},urls:{...defaults.urls,...raw.urls}}
   const invalid=()=>{throw Error('invalid_config')}
-  for(const [n,min,max] of [[c.baseSeconds,15,600],[c.openaiSeconds,60,3600],[c.liveSeconds,600,86400],
+  for(const [n,min,max] of [[c.stopDelaySeconds,10,600],[c.baseSeconds,15,600],[c.openaiSeconds,60,3600],[c.liveSeconds,600,86400],
     [c.liveDailyLimit,0,24],[c.ai.localPort,1,65535]])
     if(!Number.isInteger(n)||n<min||n>max) invalid()
-  if(!Array.isArray(c.actions)||c.actions.some(x=>!['start','restart_mihomo'].includes(x))
-    ||typeof c.notify!=='boolean'||typeof c.codexPath!=='string'||(c.codexPath&&!c.codexPath.startsWith('/'))
+  if(!Array.isArray(c.actions)||c.actions.some(x=>!actions.includes(x))
+    ||typeof c.autoTriage!=='boolean'||typeof c.maintainGateway!=='boolean'||typeof c.notify!=='boolean'||typeof c.codexPath!=='string'||(c.codexPath&&!c.codexPath.startsWith('/'))
     ||!['off','local','deepseek'].includes(c.ai.provider)||typeof c.ai.allowRemote!=='boolean'
     ||(c.ai.provider!=='off'&&!/^[a-zA-Z0-9_.:/-]{1,120}$/.test(c.ai.model))
     ||(c.ai.provider==='deepseek'&&!c.ai.allowRemote)) invalid()
@@ -57,6 +58,7 @@ export function category(kind:Kind,f:Facts):string {
     if(f.api.state!=='ok') return 'api_'+f.api.reason
     return 'healthy'
   }
+  if(f.control.state==='ok'&&f.gateway.reason==='stopped')return 'gateway_stopped'
   if(f.uplink.state==='unknown'||f.external.state==='unknown') return 'probe_unknown'
   if(f.uplink.state==='failed'&&f.external.state==='failed') return 'upstream_or_dns'
   if(f.control.state!=='ok') return 'control_unavailable'
@@ -91,7 +93,7 @@ export interface Guard {
   unexpectedStop:boolean; engineFailed:boolean; uplink:boolean; down:boolean
   allowed:Action[]; attempts:number[]; pending:boolean
 }
-export function decide(i:Incident,g:Guard):Action|undefined{
+export function decide(i:Incident,g:Guard):'start'|'restart_mihomo'|undefined{
   if(!i.opened||i.good||i.attempted||g.pending||!g.baseline||!g.idle||!g.uplink||!g.down||
     g.now<Math.max(g.pauseUntil,g.graceUntil)||g.attempts.some(t=>g.now-t<900000)||
     g.attempts.filter(t=>g.now-t<3600000).length>=2) return

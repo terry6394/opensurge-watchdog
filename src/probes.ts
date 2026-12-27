@@ -1,9 +1,10 @@
 import fs from 'node:fs'
+import {routing,type Routing} from './archive.js'
 import path from 'node:path'
 import {createHash, randomUUID} from 'node:crypto'
 import http from 'node:http'
-import {type Config,type Facts,type Fact,type Action,unknown,ok,fail,external,httpResult,interpretLive,fact} from './core.js'
-import {home,run,read,env,data,reserve} from './system.js'
+import {type Config,type Facts,type Fact,unknown,ok,fail,external,httpResult,interpretLive,fact} from './core.js'
+import {home,run,read,env,data,reserve,audit} from './system.js'
 
 const root='/Library/Application Support/OpenSurge',user=home+root
 const hash=(file:string)=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
@@ -19,7 +20,7 @@ export function baseline(){
   return {supported,port:Number.isInteger(port)&&port>0&&port<=65535?port:0,hash:gatewayConfig()}
 }
 let cached=''
-async function control(action?:Action):Promise<any>{
+async function control(action?:'start'|'restart_mihomo'|'get_route'|'set_route',route?:Routing):Promise<any>{
   const ep=local(user+'/control-endpoint.json')
   const u=new URL(ep.url)
   if(u.hostname!=='127.0.0.1'||u.protocol!=='http:'||!u.port||!Number.isSafeInteger(ep.pid)||ep.pid<=1)
@@ -37,11 +38,13 @@ async function control(action?:Action):Promise<any>{
   const s=await run('/usr/sbin/lsof',['-nP','-a','-p',String(ep.pid),'-iTCP@127.0.0.1:'+u.port,'-sTCP:LISTEN','-Fp'])
   if(s.code||!s.out.split('\n').includes('p'+ep.pid))throw Error('unverified_listener')
   const headers:Record<string,string>={Authorization:'Bearer '+fs.readFileSync(user+'/control-token','utf8').trim(),'Content-Type':'application/json'}
-  if(action)headers['Idempotency-Key']=randomUUID()
-  const endpoint=action==='start'?'gateway/start':action==='restart_mihomo'?'gateway/restart-mihomo':'overview'
+  const write=action&&action!=='get_route'
+  if(write)headers['Idempotency-Key']=randomUUID()
+  const endpoint=action==='get_route'||action==='set_route'?'local-routing':action==='start'?'gateway/start':action==='restart_mihomo'?'gateway/restart-mihomo':'overview'
+  if(write)audit('tool',{tool:action,phase:'request'})
   return new Promise((resolve,reject)=>{
     const req=http.request({host:'127.0.0.1',port:u.port,path:'/api/v1/'+endpoint,agent:false,
-      method:action?'POST':'GET',headers,signal:AbortSignal.timeout(7500)},res=>{
+      method:write?'POST':'GET',headers,signal:AbortSignal.timeout(7500)},res=>{
       let body=''
       res.setEncoding('utf8')
       res.on('error',reject)
@@ -51,10 +54,12 @@ async function control(action?:Action):Promise<any>{
         try{resolve(JSON.parse(body||'{}'))}catch{reject(Error('control_json'))}
       })
     })
-    req.on('error',reject);req.end()
+    req.on('error',reject);req.end(route?JSON.stringify({mode:route.mode,global_policy:route.selected}):undefined)
   })
 }
-export const requestRepair=async(a:Action)=>{await control(a)}
+export const requestRepair=async(a:'start'|'restart_mihomo')=>{await control(a)}
+export const getRoute=async()=>routing(await control('get_route'))
+export const setRoute=async(r:Routing)=>{await control('set_route',r)}
 export interface Detail {facts:Facts; hash:string; idle:boolean; unexpectedStop:boolean; engineFailed:boolean; port:number}
 export function lifecycle(o:any,recovery:any,ops:any[],supported:boolean){
   const sorted=[...ops].sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at))
@@ -62,16 +67,40 @@ export function lifecycle(o:any,recovery:any,ops:any[],supported:boolean){
   const idle=!!(supported&&recovery.required===false&&recovery.stage==='idle'&&!o.status_error
     &&o.status?.runtime_state!=='interrupted'&&!ops.some(x=>!['failed','succeeded','cancelled','canceled'].includes(x.state))
     &&!['starting','restarting','recovering','running','pending'].includes(o.mihomo_recovery?.state))
-  // Only an explicit fault and a prior start qualify. A stopped gateway alone is never enough.
+  // Legacy mode distinguishes a crash from an intentional stop.
   const unexpectedStop=idle&&last?.kind==='start'&&last?.state==='succeeded'
     &&o.status?.gateway==='stopped'&&o.status?.runtime_state==='failed'
-  const engineFailed=idle&&o.status?.gateway==='degraded'&&o.mihomo_recovery?.state==='failed'
+  const engineFailed=idle&&o.status?.gateway==='degraded'&&(!o.mihomo_recovery?.state||o.mihomo_recovery.state==='failed')
     &&/^(stopped|failed|not running|missing)/i.test(o.status?.mihomo||'')&&last?.kind!=='stop'
   return {idle,unexpectedStop:!!unexpectedStop,engineFailed:!!engineFailed}
 }
 async function job(label:string){
   const r=await run('/bin/launchctl',['print',label])
-  return r.code?unknown('launchctl_unavailable'):/^\s*state = running/m.test(r.out)?ok('running'):fail('inactive')
+  if(r.code)return unknown('launchctl_unavailable')
+  const state=r.out.match(/^\s*state = ([^\n]+)/m)?.[1].trim()
+  return state==='running'?ok('running'):state==='not running'||state==='waiting'||state==='exited'?fail('inactive'):unknown('in_transition')
+}
+export async function desktop(){
+  const p=await run('/bin/ps',['-ww','-U',String(process.getuid!()),'-o','comm=']).catch(()=>null)
+  if(!p||p.code||!p.out.includes('/'))return unknown('ps_unavailable')
+  return p.out.split('\n').some(s=>/(^|\/)OpenSurgeDesktop$/.test(s.trim()))?ok('running'):fail('absent')
+}
+export async function revive(action:'open_app'|'start_control'|'start_helper',allowed:()=>boolean=()=>true){
+  const app='/Applications/OpenSurge.app'
+  if(action==='open_app'){
+    const info=fs.lstatSync(app+'/Contents/MacOS/OpenSurgeDesktop')
+    if(!info.isFile()||info.uid!==0||info.mode&0o022)throw Error('untrusted_app')
+    audit('tool',{tool:'codesign',phase:'request'})
+    if((await run('/usr/bin/codesign',['--verify','--strict',app])).code)throw Error('invalid_app')
+    if(!allowed())throw Error('no_longer_authorized')
+    audit('tool',{tool:'open_app',phase:'request'})
+    if((await run('/usr/bin/open',['-g',app])).code)throw Error('open_failed')
+  }else{
+    const label=action==='start_control'?'gui/'+process.getuid!()+'/com.opensurge.control':'system/com.opensurge.helper'
+    if(!allowed())throw Error('no_longer_authorized')
+    audit('tool',{tool:action,phase:'request'})
+    if((await run('/bin/launchctl',['kickstart',label])).code)throw Error('start_denied')
+  }
 }
 export async function gateway():Promise<Detail>{
   const jobs=Promise.all([job('system/com.opensurge.helper'),job('gui/'+process.getuid!()+'/com.opensurge.control')])
@@ -88,8 +117,8 @@ export async function gateway():Promise<Detail>{
     facts.tun=!s.tun?unknown('missing_status'):/^(ready|running|active|utun)/i.test(s.tun)&&!s.tun_error?ok('ready'):fail('tun_not_ready')
     const st=local(root+'/runtime/state.json')
     facts.dns=st.local_system_dns?.owned===true&&(!s.dnsmasq||s.dnsmasq.startsWith('running'))?ok('dns_owned'):fail('dns_unverified')
-    const mismatch=(o.desired_digest&&o.applied_digest&&o.desired_digest!==o.applied_digest)
-      ||(o.desired_profile_digest&&o.applied_profile_digest&&o.desired_profile_digest!==o.applied_profile_digest)
+    const mismatch=s.gateway!=='stopped'&&((o.desired_digest&&o.applied_digest&&o.desired_digest!==o.applied_digest)
+      ||(o.desired_profile_digest&&o.applied_profile_digest&&o.desired_profile_digest!==o.applied_profile_digest))
     facts.sync=!b.supported?unknown('unsupported_mode'):mismatch?fact('degraded','pending_changes'):ok('no_mismatch')
     const ops=fs.readdirSync(user+'/operations').filter(n=>n.endsWith('.json')).map(n=>local(user+'/operations/'+n))
     guards=lifecycle(o,local(user+'/recovery.json'),ops,b.supported&&!mismatch)

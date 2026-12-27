@@ -2,6 +2,31 @@
 
 面向 macOS 的本地网关监控工具。监控 OpenSurge、外网和 Codex，按需通过 Pi AI 诊断。默认只观察，不修改网关，不调用模型。即使 Codex 离线，Node.js 进程也能独立巡检。
 
+## Quick start on macOS
+
+Use macOS with OpenSurge for Mac 0.3.6, Node.js 22.19+ and npm. Install Apple Command Line Tools for native notifications and Python 3.9+ for the terminal dashboard. From a stable folder in your home directory, run `bash scripts/install.sh`. This builds and tests the service, installs a login-only LaunchAgent and creates `~/.local/bin/osg-watch`. Optionally run `bash scripts/install-pi.sh` for model support. Existing settings are preserved. The default configuration is read-only with no inference budget.
+
+Open `Watchdog-Live.command` or run `./Watchdog-Live.command --once --lang en`. Press **L** to toggle English and Chinese. The dashboard saves this setting for the CLI. Use `osg-watch status --lang zh` for a one-time override. **F** cycles events, probes, AI and tools. **P** shows the supervisor PID separately. **K/J** scroll and **G** returns to live view. **T** offers a single optional billed test, **Y** fast or **D** deep. During a recovery prompt **Y** requests an immediate recheck, **N** pauses automatic actions for 30 minutes, **U** resumes. **Q** closes the panel. The interactive panel can restart a signal-terminated Watchdog after a 30-second prompt while it remains open. It respects normal stops. No scheduled launchd jobs are added.
+
+## 双语控制台
+
+双击 `Watchdog-Live.command`。按 L 切换并记住中英文界面，F 筛选，K/J 回看，G 回到实时，P 显示守护进程 PID，T 进入单次付费测试，Y 快速或 D 深度。恢复提示中按 Y 立即复核，N 暂停 30 分钟，U 提前恢复。设置 `"autoTriage": true` 开启自动分级。常规巡检 L0，本机恢复 L1，持续异常 L2，两轮复查未恢复、基线变化或一小时内第三次复发时 L3。恢复需要连续两次正常。自动诊断共用每小时 12 次模型请求额度。面板只显示诊断依据、工具与结果。
+
+## Automatic escalation · 0.3.0
+
+Set `autoTriage: true` in the JSON configuration to enable automatic escalation. Keep the existing provider, recovery permissions and Codex budget. This feature is off by default for other installations. The in-process scheduler handles all checks. A healthy system makes no automatic model calls.
+
+| Tier | Trigger | Behavior |
+| --- | --- | --- |
+| L0 | Healthy or two consecutive positive checks after an incident | Monitor only |
+| L1 | Confirmed local fault | Existing confirmation timer and recovery rules, independent of the model |
+| L2 | Three failed network checks, two optional live failures or unsuccessful local repair | Fast assessment, up to two model calls per round and two rounds |
+| L3 | Changed baseline, third distinct occurrence within an hour or two unresolved L2 rounds | Review history and compare the last healthy configuration. Request high effort for DeepSeek, up to three model calls. If still unresolved, flag for manual review. |
+
+One fresh check after each completed round must still show the fault before escalation. A pending repair must finish verification first. Automatic assessments share a rolling limit of 12 model requests per hour. Manual diagnostics are separate. A DeepSeek fast call requests thinking off and up to 400 output tokens. A deep call requests high effort and up to 3072 tokens. Provider billing applies. A local provider does not receive DeepSeek parameters.
+
+The model selects read-only tools by name, with no arbitrary arguments. The tools can inspect local processes, compare configuration, review incident counters, or recheck network and OpenAI endpoints. Only selected status values and timings are shared. Recovery still uses the original allowlist, backup verification and throttling. L3 cannot overwrite system files or run arbitrary commands. No raw reasoning is stored. The CLI supports `osg-watch status --json`, `osg-watch audit` and explicit single-call tests with `osg-watch diagnose --dry-run` or `osg-watch diagnose --dry-run --deep`.
+
 ## 快速开始
 
 需要 macOS、Node.js 22.19+、npm 和已安装的 OpenSurge。可选安装 Codex CLI 并完成登录。首版基于 OpenSurge for Mac 0.3.6，使用其本地接口，其他版本需要验证兼容性。
@@ -64,13 +89,37 @@ bash scripts/install.sh
 {"provider":"deepseek","model":"deepseek-flash","localPort":11434,"allowRemote":true}
 ```
 
-每次持续故障最多发起一轮模型诊断。模型无法直接调用 Shell、读取项目或授权网络操作。模型建议只接受固定枚举，可请求复测。模型超时或缺席时基础巡检和已授权的确定性规则继续工作。首版将模型调用放在独立子进程并精简环境变量，进程仍使用相同的 macOS 用户权限。
+关闭 autoTriage 时，默认每次持续故障发起一轮模型诊断。启用常驻恢复时，基础故障持续存在会在第 5、10、15 次连续异常时尝试再次诊断。模型无法直接调用 Shell、读取项目或授权网络操作。模型只可请求预定义的复测和恢复动作。模型超时或缺席时基础巡检和已授权的确定性规则继续工作。首版将模型调用放在独立子进程并精简环境变量，进程仍使用相同的 macOS 用户权限。
 
-## 有限修复与安全边界
+## 保持网关在线
 
-`actions` 默认为空数组。建议先只读观察 24 至 48 小时。仅在本机可接管的维护窗口验证动作和版本兼容性后，按需加入 `start` 或 `restart_mihomo`。开启后也只在同网段旁路由、DHCP 关闭、TUN 与系统 DNS 启用、配置与健康基线一致、无维护或恢复中的操作、国内可达而两个外网探针都失败时考虑执行。
+默认 `actions` 为空。需要主动拉起网关时，将下面三个字段合并进配置，保留其他字段，然后重启 Watchdog。只需要网关保活时，可单独选择 `["start"]`。
 
-启动需要明确的异常停止证据和上次成功启动记录。仅重启引擎需要控制服务报告网关降级和内建恢复已失败。证据不足时仅记录。手动停网或升级前先暂停守护服务。每次故障最多提交一次动作，冷却 15 分钟，滚动一小时最多两次。未确认的动作会阻止下一次自动提交。超时先复查，禁止盲目重试。未实现备用出口自动切换、全网关重载、系统网络设置修改或下游设备探针。
+```json
+{
+  "maintainGateway": true,
+  "stopDelaySeconds": 30,
+  "actions": ["start", "open_app", "start_control", "start_helper", "restart_mihomo", "restore_route"]
+}
+```
+
+在网关、国内探针和两个外网目标均正常时建立首次健康备份。用 `osg-watch status` 确认备份已建立。**维护或升级前先执行 `osg-watch pause 30m`**，需要提前结束维护可执行 `osg-watch resume`。启用保活后，手动停止网关或退出应用都会触发守护。
+
+- 内部每 10 秒检查本机。连续确认 30 秒并复查后，通过 OpenSurge 控制接口启动停止的网关。无需模型、外网或 Codex。仅支持同网段、DHCP 关闭、TUN 和系统 DNS 启用的配置。服务忙、恢复中、配置或策略与基线不符时暂停相应动作。启动后检查网关、引擎、TUN 和 DNS，另行探测外网与 OpenAI。
+- 桌面进程缺失时检查应用签名并后台打开。对已注册但不运行的控制服务或 helper 仅尝试 kickstart。不会强制杀进程、重装服务或要求 sudo。权限不足需人工介入。仅在明确引擎故障且 OpenSurge 没有正在恢复时请求重启 mihomo。
+- 仅在模型请求、国内正常、两个外网探针持续失败、网关正常、本机出口选择已变、健康配置与策略摘要匹配且 120 秒宽限期结束时，才考虑恢复上一次健康的规则模式或全局选择。操作前备份并复查，恢复后检测，45 秒后仍未恢复则尝试回到动作前的选择并回读。期间若有人改动、服务不可用、暂停或超时则需人工核对。不会根据模型文本改写系统文件、订阅、DNS、设备策略或任意执行命令。
+- 启动网关、打开应用分别冷却 60 秒，其余分别冷却 15 分钟。每小时每类最多 3 次，合计最多 6 次。提交后未确认时先等待复查。观察模式以外的旧配置若保留 `maintainGateway: false`，则沿用原本仅针对意外停机或引擎故障的有限恢复条件，手动停机会被尊重。
+
+### 同时退出应用和网关
+
+v0.2.1 允许在用户退出应用、控制服务随之卸载时，先用本机校验过的应用恢复控制服务。桌面退出与网关停止共用一个确认窗口。应用拉起后，在 60 秒内重新发现停止的网关时，仍需校验控制服务、网关状态、策略和备份，随后可以直接申请启动。单独的退出事件重新计时。即使没有打开面板，也由后台服务计时。
+
+面板可读取 `status --json` 返回的 `guardian.prompt`，在截止前以 `osg-watch recover-now <id>` 请求立即复核当前事件。使用 `osg-watch pause 30m` 进入维护，使用 `osg-watch resume` 提前结束。过期请求不会用于其他事件。模型诊断可返回一项预定义的公开依据，审计中记录模型调用时间、工具请求和复核结果，不保存原始回复。
+
+## 备份与审计
+
+数据目录中的 `snapshots/` 按内容去重，包含主配置、已导入配置、设备策略、来源与偏好及可读的出口选择。可能含敏感信息，目录 0700、文件 0600，不上传。请自行按需归档，保留 `guardian.json` 引用的快照。健康基线变化时先核对变更，避免把损坏配置当作新基线。
+`osg-watch audit` 显示最近 30 条检查、模型请求、动作和验证事件。完整记录在 `audit/YYYY-MM-DD.jsonl`，按 UTC 分日保留 90 天。短事件列表用 `osg-watch history`。审计不含密钥、出口名称或原始响应，属于本机记录，未提供防篡改保证。
 
 ## 开发
 

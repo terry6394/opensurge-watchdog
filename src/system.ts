@@ -61,6 +61,7 @@ export function run(bin:string,args:string[],timeout=5000,input='',cwd=data,vars
 export const historyPath=join(data,'history.json')
 export function log(event:string,fields:Record<string,unknown>={}){
   const at=Date.now()
+  audit(event,fields)
   const lines=read<{at:number}[]>(historyPath,[]).filter(x=>at-x.at<14*86400000)
   save('history.json',[...lines.slice(-499),{at,event,...fields}])
 }
@@ -69,4 +70,39 @@ export function notify(c:Config,message:string){
   const binary=join(data,'OSGWatch.app/Contents/MacOS/OSGWatch')
   if(!fs.existsSync(binary)){log('notification_unavailable');return}
   void run(binary,[message],8000).then(x=>{if(x.code!==0)log('notification_unavailable')})
+}
+
+// One line per observation or decision. Never pass raw process output, control
+// responses, provider messages, subscription names, or identifiers to this API.
+export function audit(event:string,fields:Record<string,unknown>={}){
+  const day=new Date().toISOString().slice(0,10)
+  const folder=join(data,'audit')
+  fs.mkdirSync(folder,{recursive:true,mode:0o700})
+  const d=fs.lstatSync(folder)
+  if(!d.isDirectory()||d.uid!==process.getuid!()||d.mode&0o077)throw Error('unsafe_audit_dir')
+  const fd=fs.openSync(join(folder,day+'.jsonl'),fs.constants.O_WRONLY|fs.constants.O_APPEND|fs.constants.O_CREAT|fs.constants.O_NOFOLLOW,0o600)
+  try{
+    const meta=fs.fstatSync(fd)
+    if(!meta.isFile()||meta.uid!==process.getuid!()||meta.mode&0o077)throw Error('unsafe_audit')
+    fs.writeSync(fd,JSON.stringify({at:Date.now(),event,...fields})+'\n')
+    if(event!=='probe')fs.fsyncSync(fd)
+  }finally{ fs.closeSync(fd) }
+  if(lastDay!==day){
+    lastDay=day
+    for(const name of fs.readdirSync(folder))if(/^\d{4}-\d\d-\d\d\.jsonl$/.test(name)
+      &&Date.parse(name.slice(0,10))<Date.parse(day)-89*86400000)fs.unlinkSync(join(folder,name))
+  }
+}
+let lastDay=''
+export function auditTail(){
+  const folder=join(data,'audit')
+  if(!fs.existsSync(folder))return []
+  const result:any[]=[]
+  for(const filename of fs.readdirSync(folder).filter(n=>/^\d{4}-\d\d-\d\d\.jsonl$/.test(n)).sort().reverse()){
+    for(const row of fs.readFileSync(join(folder,filename),'utf8').trim().split('\n').reverse()){
+      try{result.unshift(JSON.parse(row))}catch{}
+      if(result.length>=30)return result
+    }
+  }
+  return result
 }

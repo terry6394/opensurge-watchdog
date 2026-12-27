@@ -1,0 +1,4 @@
+{
+  "name":"osg-diagnosis","private":true,"version":"0.1.0","type":"module",
+  "dependencies":{"@earendil-works/pi-ai":"1.12.0"}
+}

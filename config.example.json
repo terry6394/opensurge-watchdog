@@ -1,0 +1,17 @@
+{
+  "baseSeconds": 60,
+  "openaiSeconds": 300,
+  "liveSeconds": 3600,
+  "liveDailyLimit": 0,
+  "notify": true,
+  "actions": [],
+  "ai": {"provider": "off", "model": "", "localPort": 11434, "allowRemote": false},
+  "urls": {
+    "domestic": "https://www.baidu.com/",
+    "github": "https://github.com/",
+    "google": "https://www.google.com/generate_204",
+    "openai": "https://chatgpt.com/",
+    "api": "https://api.openai.com/v1/models"
+  },
+  "codexPath": ""
+}
